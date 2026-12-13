@@ -1,0 +1,522 @@
+From 551f36b428be0b9da417af6a679fa8272d20916e Mon Sep 17 00:00:00 2001
+From: Takumi Murata <murata.takumi0710@gmail.com>
+Date: Tue, 1 Dec 2026 13:23:17 +0900
+Subject: [PATCH] ENH: Add `mclennan_tourky`
+
+Add `mclennan_tourky`, which finds a mixed-action epsilon-Nash equilibrium
+of an N-player normal form game by the imitation game algorithm of
+McLennan and Tourky (2006), as in QuantEcon.py. The fixed point
+computation uses QuantEcon.jl's `_compute_fixed_point_ig`, which solves the
+imitation games as linear complementarity problems (requires the QuantEcon.jl
+version that adds `compute_fixed_point(...; method=:imitation_game)`).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .github/copilot-instructions.md           |   1 +
+ docs/src/lib/computing_nash_equilibria.md |   2 +
+ src/GameTheory.jl                         |   4 +
+ src/mclennan_tourky.jl                    | 256 ++++++++++++++++++++++
+ test/runtests.jl                          |   1 +
+ test/test_abstract_normal_form_game.jl    |   3 +
+ test/test_mclennan_tourky.jl              | 146 ++++++++++++
+ 7 files changed, 413 insertions(+)
+ create mode 100644 src/mclennan_tourky.jl
+ create mode 100644 test/test_mclennan_tourky.jl
+
+diff --git a/.github/copilot-instructions.md b/.github/copilot-instructions.md
+index e3361d4..3398cab 100644
+--- a/.github/copilot-instructions.md
++++ b/.github/copilot-instructions.md
+@@ -51,6 +51,7 @@ GameTheory.jl is a Julia package that implements algorithms and data structures
+ - `support_enumeration.jl`: Mixed strategy Nash equilibria via support enumeration, for 2-player games (linear systems) and for N-player games (polynomial systems, solved by an `AbstractSupportEnumerationSolver`)
+ - `vertex_enumeration.jl`: Mixed strategy Nash equilibria via vertex enumeration
+ - `lemke_howson.jl`: A mixed strategy Nash equilibrium by the Lemke-Howson algorithm
++- `mclennan_tourky.jl`: An approximate (epsilon-)Nash equilibrium of an N-player game by the McLennan-Tourky imitation game algorithm; the fixed point computation is QuantEcon.jl's internal `_compute_fixed_point_ig` (behind `compute_fixed_point(...; method=:imitation_game)`), which solves the imitation games as linear complementarity problems, since QuantEcon.jl cannot depend on this package's `lemke_howson`
+ - `lrsnash.jl`: Nash equilibria using LRS library (vertex enumeration)
+ - `homotopy_continuation.jl`: Nash equilibria using polynomial homotopy continuation (`hc_solve`), and `HCSolver`, the default solver for N-player `support_enumeration` (so this file is included after `support_enumeration.jl`)
+ - `repeated_game.jl`: Tools for repeated games analysis
+diff --git a/docs/src/lib/computing_nash_equilibria.md b/docs/src/lib/computing_nash_equilibria.md
+index feea520..0830d6a 100644
+--- a/docs/src/lib/computing_nash_equilibria.md
++++ b/docs/src/lib/computing_nash_equilibria.md
+@@ -6,6 +6,7 @@ Modules = [GameTheory]
+ Pages   = [
+     "pure_nash.jl",
+     "lemke_howson.jl",
++    "mclennan_tourky.jl",
+     "support_enumeration.jl",
+     "vertex_enumeration.jl",
+     "lrsnash.jl",
+@@ -20,6 +21,7 @@ Modules = [GameTheory]
+ Pages   = [
+     "pure_nash.jl",
+     "lemke_howson.jl",
++    "mclennan_tourky.jl",
+     "support_enumeration.jl",
+     "vertex_enumeration.jl",
+     "lrsnash.jl",
+diff --git a/src/GameTheory.jl b/src/GameTheory.jl
+index bfa3ef9..633d183 100644
+--- a/src/GameTheory.jl
++++ b/src/GameTheory.jl
+@@ -75,6 +75,7 @@ include("pure_nash.jl")
+ include("repeated_game.jl")
+ include("random.jl")
+ include("lemke_howson.jl")
++include("mclennan_tourky.jl")
+ include("vertex_enumeration.jl")
+ include("game_converters.jl")
+ include("util.jl")
+@@ -125,6 +126,9 @@ export
+     # Lemke-Howson
+     lemke_howson, lemke_howson!,
+ 
++    # McLennan-Tourky
++    mclennan_tourky,
++
+     # Support Enumeration
+     support_enumeration, support_enumeration_task,
+ 
+diff --git a/src/mclennan_tourky.jl b/src/mclennan_tourky.jl
+new file mode 100644
+index 0000000..c8026d0
+--- /dev/null
++++ b/src/mclennan_tourky.jl
+@@ -0,0 +1,256 @@
++#=
++Compute mixed Nash equilibria of an N-player normal form game by applying the
++imitation game algorithm by McLennan and Tourky (2006) to the best response
++correspondence.
++
++Julia version of QuantEcon.py/mclennan_tourky.py
++=#
++
++"""
++    MTResult
++
++Result of `mclennan_tourky`.
++
++# Fields
++
++- `NE::NTuple{N,Vector{Float64}}`: Computed (epsilon-)Nash equilibrium.
++- `converged::Bool`: Whether the routine has converged.
++- `num_iter::Int`: Number of iterations.
++- `max_iter::Int`: Maximum number of iterations.
++- `init::NTuple{N,Vector{Float64}}`: Initial action profile used, with each
++  action represented as a mixed action.
++- `epsilon::Float64`: Value of epsilon used.
++"""
++struct MTResult{N}
++    NE::NTuple{N,Vector{Float64}}
++    converged::Bool
++    num_iter::Int
++    max_iter::Int
++    init::NTuple{N,Vector{Float64}}
++    epsilon::Float64
++end
++
++
++"""
++    mclennan_tourky(g; init=nothing, epsilon=1e-3, max_iter=200,
++                    full_output=Val(false))
++
++Find one mixed-action epsilon-Nash equilibrium of an N-player normal form
++game by the fixed point computation algorithm by McLennan and Tourky (2006).
++
++The algorithm applies the imitation game algorithm (implemented in
++QuantEcon.jl's `compute_fixed_point` with `method=:imitation_game`) to a
++selection of the best response correspondence, the one that selects the
++best response action with the smallest index.
++
++# Arguments
++
++- `g::AbstractNormalFormGame{N}`: N-player normal form game, with `N >= 2`.
++- `init`: Initial action profile, a collection of length `N` whose elements
++  are pure actions (integers) or mixed actions (vectors). If `nothing`,
++  the profile in which every player plays action 1 is used.
++- `epsilon::Real`: Value of epsilon-optimality.
++- `max_iter::Integer`: Maximum number of iterations.
++- `full_output::Union{Val{true},Val{false}}`: If `Val(false)`, only the
++  computed Nash equilibrium is returned. If `Val(true)`, the return value is
++  `(NE, res)`, where `NE` is the Nash equilibrium and `res` is a `MTResult`
++  object.
++
++# Returns
++
++- `NE::NTuple{N,Vector{Float64}}`: Tuple of computed (epsilon-)Nash
++  equilibrium mixed actions.
++- `res::MTResult`: Object containing information about the computation.
++  Returned only when `full_output` is `Val(true)`. See `MTResult` for
++  details.
++
++# Examples
++
++Consider the following version of the 3-player "anti-coordination" game,
++where action 1 is a safe action which yields payoff 1, while action 2 is a
++risky action which yields payoff `v` if no other player plays action 2 and 0
++otherwise:
++
++```julia
++julia> N, v = 3, 2;
++
++julia> payoff_array = zeros(fill(2, N)...);
++
++julia> payoff_array[1, fill(:, N-1)...] .= 1;
++
++julia> payoff_array[2, fill(1, N-1)...] = v;
++
++julia> g = NormalFormGame(ntuple(_ -> Player(payoff_array), N))
++2×2×2 NormalFormGame{3, Float64}:
++[:, :, 1] =
++ (1.0, 1.0, 1.0)  (1.0, 2.0, 1.0)
++ (2.0, 1.0, 1.0)  (0.0, 0.0, 1.0)
++
++[:, :, 2] =
++ (1.0, 1.0, 2.0)  (1.0, 0.0, 0.0)
++ (0.0, 1.0, 0.0)  (0.0, 0.0, 0.0)
++```
++
++This game has a unique symmetric Nash equilibrium, where the equilibrium
++action is given by ``(p^*, 1-p^*)`` with ``p^* = 1/v^{1/(N-1)}``:
++
++```julia
++julia> p_star = 1/(v^(1/(N-1)))
++0.7071067811865475
++```
++
++Obtain an approximate Nash equilibrium of this game by `mclennan_tourky`:
++
++```julia
++julia> epsilon = 1e-5;  # Value of epsilon-optimality
++
++julia> NE = mclennan_tourky(g, epsilon=epsilon)
++([0.7071075439476358, 0.2928924560523642], [0.7071075439476358, 0.2928924560523642], [0.7071075439476358, 0.2928924560523642])
++
++julia> is_nash(g, NE, tol=epsilon)
++true
++```
++
++Additional information is returned if `full_output` is set `Val(true)`:
++
++```julia
++julia> NE, res = mclennan_tourky(g, epsilon=epsilon, full_output=Val(true));
++
++julia> res.converged
++true
++
++julia> res.num_iter
++18
++```
++
++# References
++
++- A. McLennan and R. Tourky, "From Imitation Games to Kakutani," 2006.
++"""
++function mclennan_tourky(g::AbstractNormalFormGame{N,T};
++                         init=nothing,
++                         epsilon::Real=1e-3,
++                         max_iter::Integer=200,
++                         full_output::Union{Val{true},Val{false}}=Val(false)
++                         ) where {N,T}
++    N >= 2 || throw(ArgumentError("Not implemented for 1-player games"))
++    max_iter >= 1 ||
++        throw(ArgumentError("max_iter must be a positive integer"))
++    g = convert(NormalFormGame, g)
++    nums_actions = g.nums_actions
++
++    if init === nothing
++        init = ntuple(_ -> 1, Val(N))
++    end
++    length(init) == N ||
++        throw(ArgumentError("init must be of length $N"))
++    init_mixed = ntuple(
++        i -> _to_mixed_action(init[i], nums_actions[i], i), Val(N)
++    )
++
++    indptr = Vector{Int}(undef, N+1)
++    indptr[1] = 1
++    for i in 1:N
++        indptr[i+1] = indptr[i] + nums_actions[i]
++    end
++
++    x_init = reduce(vcat, init_mixed)
++
++    is_approx_fp(x) = is_nash(g, _get_action_profile(x, indptr, Val(N)),
++                              tol=epsilon)
++    br_selection(x) = _best_response_selection(x, g, indptr)
++
++    x_star, converged, num_iter = QuantEcon._compute_fixed_point_ig(
++        br_selection, x_init, max_iter, 0, 1, is_approx_fp
++    )
++    NE = _get_action_profile(x_star, indptr, Val(N))
++
++    return _mt_output(NE, converged, num_iter, max_iter, init_mixed,
++                      epsilon, full_output)
++end
++
++_mt_output(NE, converged, num_iter, max_iter, init, epsilon, ::Val{false}) =
++    NE
++
++_mt_output(NE, converged, num_iter, max_iter, init, epsilon, ::Val{true}) =
++    NE, MTResult(NE, converged, num_iter, Int(max_iter), init,
++                 Float64(epsilon))
++
++
++"""
++    _to_mixed_action(action, num_actions, i)
++
++Convert player `i`'s action `action` (pure or mixed) to a mixed action
++represented by a `Vector{Float64}` of length `num_actions`.
++"""
++function _to_mixed_action(action::PureAction, num_actions::Integer, i)
++    1 <= action <= num_actions || throw(ArgumentError(
++        "init[$i] must satisfy 1 <= init[$i] <= $num_actions"
++    ))
++    return pure2mixed(num_actions, action)
++end
++
++function _to_mixed_action(action::AbstractVector{<:Real},
++                          num_actions::Integer, i)
++    length(action) == num_actions || throw(ArgumentError(
++        "init[$i] must have length $num_actions"
++    ))
++    return Vector{Float64}(action)
++end
++
++
++"""
++    _best_response_selection(x, g, indptr)
++
++Selection of the best response correspondence of `g` that selects the best
++response action with the smallest index when there are ties, where the
++input and output are flattened action profiles.
++
++# Arguments
++
++- `x::Vector{Float64}`: Flattened action profile, of length
++  `sum(g.nums_actions)`.
++- `g::NormalFormGame{N}`: N-player normal form game.
++- `indptr::Vector{Int}`: Vector of `N+1` integers such that player `i`'s
++  mixed action is `x[indptr[i]:indptr[i+1]-1]`.
++
++# Returns
++
++- `out::Vector{Float64}`: Flattened profile of the best response actions,
++  each represented as a mixed action.
++"""
++function _best_response_selection(x::Vector{Float64},
++                                  g::NormalFormGame{N},
++                                  indptr::Vector{Int}) where N
++    out = zeros(length(x))
++    action_profile = _get_action_profile(x, indptr, Val(N))
++
++    for i in 1:N
++        opponents_actions = N == 2 ? action_profile[3-i] :
++                            get_opponents_actions(action_profile, i)
++        a = best_response(g.players[i], opponents_actions)
++        out[indptr[i]+a-1] = 1
++    end
++
++    return out
++end
++
++
++"""
++    _get_action_profile(x, indptr, Val(N))
++
++Obtain a tuple of mixed actions from a flattened action profile.
++
++# Arguments
++
++- `x::Vector{Float64}`: Flattened action profile.
++- `indptr::Vector{Int}`: Vector of `N+1` integers such that player `i`'s
++  mixed action is `x[indptr[i]:indptr[i+1]-1]`.
++
++# Returns
++
++- `action_profile::NTuple{N,Vector{Float64}}`: Tuple of N mixed actions.
++"""
++_get_action_profile(x::Vector{Float64}, indptr::Vector{Int},
++                    ::Val{N}) where {N} =
++    ntuple(i -> x[indptr[i]:indptr[i+1]-1], Val(N))
+diff --git a/test/runtests.jl b/test/runtests.jl
+index e67363c..18addb9 100644
+--- a/test/runtests.jl
++++ b/test/runtests.jl
+@@ -13,6 +13,7 @@ include("test_random.jl")
+ include("test_support_enumeration.jl")
+ include("test_vertex_enumeration.jl")
+ include("test_lemke_howson.jl")
++include("test_mclennan_tourky.jl")
+ include("test_lrsnash.jl")
+ include("test_homotopy_continuation.jl")
+ include("test_game_converters.jl")
+diff --git a/test/test_abstract_normal_form_game.jl b/test/test_abstract_normal_form_game.jl
+index 38a4d38..ed46a48 100644
+--- a/test/test_abstract_normal_form_game.jl
++++ b/test/test_abstract_normal_form_game.jl
+@@ -279,6 +279,9 @@ GameTheory.payoff_profile(::BadRules, a) = (1, 2, 3)
+         @test pure_nash(ThreePlayerRules()) ==
+             pure_nash(NormalFormGame(ThreePlayerRules()))
+         @test lemke_howson(mp) == lemke_howson(g_mp)
++        @test mclennan_tourky(mp) == mclennan_tourky(g_mp)
++        @test mclennan_tourky(ThreePlayerRules()) ==
++            mclennan_tourky(NormalFormGame(ThreePlayerRules()))
+         @test support_enumeration(mp) == support_enumeration(g_mp)
+         @test_throws ArgumentError support_enumeration(mp, tol=1e-8)
+         @test support_enumeration(mp, HCSolver(seed=UInt32(1234)), tol=1e-8) ==
+diff --git a/test/test_mclennan_tourky.jl b/test/test_mclennan_tourky.jl
+new file mode 100644
+index 0000000..61e3f0b
+--- /dev/null
++++ b/test/test_mclennan_tourky.jl
+@@ -0,0 +1,146 @@
++# ------------------------------------ #
++# Testing mclennan_tourky              #
++# ------------------------------------ #
++
++using Random
++using GameTheory: MTResult, _best_response_selection, _get_action_profile
++
++@testset "mclennan_tourky.jl" begin
++
++    # N-player anti-coordination game: action 1 yields payoff 1, and action 2
++    # yields payoff v if all the others play action 1 and 0 otherwise
++    function anti_coordination(N, v)
++        payoff_array = zeros(fill(2, N)...)
++        payoff_array[1, fill(:, N-1)...] .= 1
++        payoff_array[2, fill(1, N-1)...] = v
++        return NormalFormGame(ntuple(_ -> Player(payoff_array), N))
++    end
++
++    # Unique symmetric NE action: (p_star, 1 - p_star)
++    p_star(N, v) = 1 / v^(1 / (N-1))
++
++    @testset "anti-coordination game" begin
++        for (N, v) in ((2, 2), (3, 2), (4, 3))
++            g = anti_coordination(N, v)
++            epsilon = 1e-5
++            NE, res = mclennan_tourky(g, epsilon=epsilon,
++                                      full_output=Val(true))
++            @test res isa MTResult{N}
++            @test res.converged
++            @test res.NE == NE
++            @test res.epsilon == epsilon
++            @test res.max_iter == 200
++            @test res.init == ntuple(_ -> [1., 0.], N)
++            @test 1 <= res.num_iter <= res.max_iter
++            @test is_nash(g, NE, tol=epsilon)
++            for i in 1:N
++                @test isapprox(NE[i], [p_star(N, v), 1 - p_star(N, v)],
++                               atol=1e-4)
++            end
++        end
++    end
++
++    @testset "values from QuantEcon.py" begin
++        # Computed with QuantEcon.py 0.11.2
++        g = anti_coordination(3, 2)
++        NE, res = mclennan_tourky(g, epsilon=1e-5, full_output=Val(true))
++        @test res.num_iter == 18
++        for i in 1:3
++            @test isapprox(NE[i], [0.7071075439463927, 0.29289245605360725],
++                           atol=1e-10)
++        end
++    end
++
++    @testset "2-player games" begin
++        # Matching pennies
++        g = NormalFormGame(Player([1 -1; -1 1]), Player([-1 1; 1 -1]))
++        epsilon = 1e-6
++        NE = mclennan_tourky(g, epsilon=epsilon)
++        @test is_nash(g, NE, tol=epsilon)
++        @test isapprox_act_profs(NE, ([0.5, 0.5], [0.5, 0.5]))
++
++        # From von Stengel (2007) in Algorithmic Game Theory
++        A = [3 3; 2 5; 0 6]
++        B = [3 2 3; 2 6 1]
++        g = NormalFormGame(Player(A), Player(B))
++        NE = mclennan_tourky(g, epsilon=epsilon)
++        @test is_nash(g, NE, tol=epsilon)
++    end
++
++    @testset "pure Nash equilibrium" begin
++        # Prisoners' dilemma: (2, 2) is reached in one iteration
++        g = NormalFormGame([(1, 1) (-2, 3); (3, -2) (0, 0)])
++        NE, res = mclennan_tourky(g, full_output=Val(true))
++        @test NE == ([0., 1.], [0., 1.])
++        @test res.converged
++        @test res.num_iter == 2
++
++        # init already an equilibrium
++        NE, res = mclennan_tourky(g, init=(2, 2), full_output=Val(true))
++        @test NE == ([0., 1.], [0., 1.])
++        @test res.num_iter == 1
++    end
++
++    @testset "init" begin
++        g = anti_coordination(3, 2)
++        epsilon = 1e-4
++        for init in ((1, 2, 1), ([0.5, 0.5], [0.2, 0.8], 2), [1, 1, 1])
++            NE, res = mclennan_tourky(g, init=init, epsilon=epsilon,
++                                      full_output=Val(true))
++            @test res.converged
++            @test is_nash(g, NE, tol=epsilon)
++        end
++        _, res = mclennan_tourky(g, init=([0.5, 0.5], 2, 1),
++                                 full_output=Val(true))
++        @test res.init == ([0.5, 0.5], [0., 1.], [1., 0.])
++    end
++
++    @testset "random games" begin
++        rng = MersenneTwister(1234)
++        epsilon = 1e-3
++        for nums_actions in ((2, 3), (4, 4), (2, 2, 2), (3, 2, 4), (2, 2, 2, 2))
++            g = random_game(rng, nums_actions)
++            NE, res = mclennan_tourky(g, epsilon=epsilon,
++                                      full_output=Val(true))
++            @test length(NE) == length(nums_actions)
++            for (i, a) in enumerate(NE)
++                @test length(a) == nums_actions[i]
++                @test all(a .>= -1e-12)
++                @test sum(a) ≈ 1
++            end
++            @test res.converged == is_nash(g, NE, tol=epsilon)
++        end
++    end
++
++    @testset "max_iter" begin
++        g = anti_coordination(3, 2)
++        NE, res = mclennan_tourky(g, epsilon=1e-10, max_iter=5,
++                                  full_output=Val(true))
++        @test !res.converged
++        @test res.num_iter == 5
++        @test res.max_iter == 5
++    end
++
++    @testset "_best_response_selection" begin
++        g = anti_coordination(3, 2)
++        indptr = [1, 3, 5, 7]
++        x = [1., 0., 1., 0., 1., 0.]
++        @test _best_response_selection(x, g, indptr) == [0., 1., 0., 1., 0., 1.]
++        x = [0., 1., 0., 1., 0., 1.]
++        @test _best_response_selection(x, g, indptr) == [1., 0., 1., 0., 1., 0.]
++        @test _get_action_profile(x, indptr, Val(3)) ==
++            ([0., 1.], [0., 1.], [0., 1.])
++    end
++
++    @testset "invalid arguments" begin
++        g1 = NormalFormGame(Player([1, 2, 3]))
++        @test_throws ArgumentError mclennan_tourky(g1)
++
++        g = anti_coordination(3, 2)
++        @test_throws ArgumentError mclennan_tourky(g, init=(1, 1))
++        @test_throws ArgumentError mclennan_tourky(g, init=(1, 1, 3))
++        @test_throws ArgumentError mclennan_tourky(g, init=(1, 1, [1.]))
++        @test_throws ArgumentError mclennan_tourky(g, max_iter=0)
++    end
++
++end
+-- 
+2.45.2
+

@@ -1,0 +1,636 @@
+From 3896ea6aaef097a041b9f78e25742a8ef13057bf Mon Sep 17 00:00:00 2001
+From: Takumi Murata <murata.takumi0710@gmail.com>
+Date: Tue, 1 Dec 2026 13:19:27 +0900
+Subject: [PATCH] ENH: Add the imitation game method to `compute_fixed_point`
+
+Add `method=:imitation_game` to `compute_fixed_point`, which computes an
+approximate fixed point by the imitation game algorithm of McLennan and
+Tourky (2006), as in QuantEcon.py.
+
+QuantEcon.jl cannot use GameTheory.jl's `lemke_howson` (GameTheory.jl
+depends on QuantEcon.jl), so the imitation games are formulated as linear
+complementarity problems and solved by `_lcp_lemke_howson!`, a variant of
+`lcp_lemke!` that starts from the trivial solution z = 0 (q >= 0) by
+bringing z_k into the basis, without the artificial variable, and stops
+when w_k or z_k leaves the basis (the Lemke-Howson algorithm as
+complementary pivoting). If `_lcp_lemke_howson!` does not succeed
+(iteration limit, ray termination, or numerical difficulties),
+`_solve_imitation_game` issues a warning.
+
+The internal `_compute_fixed_point_ig` takes a custom `is_approx_fp`, to
+be used by `mclennan_tourky` in GameTheory.jl.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/compute_fp.jl       | 239 ++++++++++++++++++++++++++++++++++++++--
+ src/lcp_lemke.jl        | 142 ++++++++++++++++++++++++
+ test/test_compute_fp.jl |  98 ++++++++++++++++
+ test/test_lcp_lemke.jl  |  48 ++++++++
+ 4 files changed, 517 insertions(+), 10 deletions(-)
+
+diff --git a/src/compute_fp.jl b/src/compute_fp.jl
+index 7ce283b..5994121 100644
+--- a/src/compute_fp.jl
++++ b/src/compute_fp.jl
+@@ -10,33 +10,51 @@ References
+ ----------
+ 
+ https://lectures.quantecon.org/jl/optgrowth.html
++
++A. McLennan and R. Tourky, "From Imitation Games to Kakutani," 2006.
+ =#
+ 
+ 
+ @doc doc"""
+-    compute_fixed_point(T, v; err_tol=1e-4, max_iter=100, verbose=2, print_skip=10)
++    compute_fixed_point(T, v; err_tol=1e-4, max_iter=100, verbose=2,
++                        print_skip=10, method=:iteration)
+ 
+-Repeatedly apply a function to search for a fixed point.
++Compute an approximate fixed point of the function `T`.
+ 
+-Approximates ``T^∞ v``, where ``T`` is an operator (function) and ``v`` is an initial
+-guess for the fixed point. Will terminate either when `|T^{k+1}(v) - T^k v| <
+-err_tol` or `max_iter` iterations has been exceeded.
++The default method `:iteration` repeatedly applies `T`: it approximates
++``T^∞ v``, where ``T`` is an operator (function) and ``v`` is an initial guess
++for the fixed point, and terminates either when `|T^{k+1}(v) - T^k v| <=
++err_tol` or `max_iter` iterations has been exceeded. Provided that ``T`` is a
++contraction mapping or similar, the return value will be an approximation to
++the fixed point of ``T``.
+ 
+-Provided that ``T`` is a contraction mapping or similar, the return value will
+-be an approximation to the fixed point of ``T``.
++The method `:imitation_game` uses the "imitation game algorithm" developed by
++McLennan and Tourky (2006), which internally constructs a sequence of
++two-player games called imitation games and utilizes their Nash equilibria,
++computed by the Lemke-Howson algorithm, here formulated as a linear
++complementarity problem and solved by a variant of `lcp_lemke`. It finds an
++approximate fixed point of `T`, a point ``v^*`` such that
++``\max |T(v^*) - v^*| \leq`` `err_tol`, provided `T` is a function that
++satisfies the assumptions of Brouwer's fixed point theorem, i.e., a continuous
++function that maps a compact and convex set to itself.
+ 
+ # Arguments
+ 
+ - `T::Function`: A function representing the operator ``T``.
+-- `v::TV`: The initial condition. An object of type `TV`.
++- `v::TV`: The initial condition. An object of type `TV` (a number or an
++  array).
+ - `err_tol::Real(1e-4)`: Stopping tolerance for iterations.
+ - `max_iter::Integer(100)`: Maximum number of iterations.
+ - `verbose::Integer(2)`: Level of feedback (0 for no output, 1 for warnings only, 2 for warning and convergence messages during iteration).
+ - `print_skip::Integer(10)`: If `verbose == 2`, how many iterations to apply between print messages.
++- `method::Symbol(:iteration)`: Method of computing an approximate fixed
++  point, `:iteration` or `:imitation_game`.
+ 
+ # Returns
+ 
+-- `::TV`: The fixed point of the operator `T`. Has type `TV`.
++- `::TV`: The fixed point of the operator `T`. Has type `TV` if `method` is
++  `:iteration`; if `method` is `:imitation_game`, it is a floating point
++  number or array of the same shape as `v`.
+ 
+ # Examples
+ 
+@@ -52,17 +70,44 @@ julia> x_star
+ 0.16702641162980347
+ ```
+ 
++With the imitation game algorithm:
++
++```julia
++julia> x_star = compute_fixed_point(x->T(x, 0.3), 0.4, verbose=0,
++                                    method=:imitation_game);
++
++julia> abs(T(x_star, 0.3) - x_star) <= 1e-4  # err_tol=1e-4
++true
++```
++
++# References
++
++- A. McLennan and R. Tourky, "From Imitation Games to Kakutani," 2006.
+ """
+ function compute_fixed_point(T::Function,
+                             v::TV;
+                             err_tol=1e-4,
+                             max_iter=100,
+                             verbose=2,
+-                            print_skip=10) where TV
++                            print_skip=10,
++                            method::Symbol=:iteration) where TV
+ 
+     if !(verbose in (0, 1, 2))
+         throw(ArgumentError("verbose should be 0, 1 or 2"))
+     end
++    if !(method in (:iteration, :imitation_game))
++        throw(ArgumentError("method should be :iteration or :imitation_game"))
++    end
++
++    if method == :imitation_game
++        if max_iter < 1
++            throw(ArgumentError("max_iter must be a positive integer"))
++        end
++        is_approx_fp = x -> Base.maximum(abs, T(x) .- x) <= err_tol
++        v_star, _, _ = _compute_fixed_point_ig(T, v, max_iter, verbose,
++                                               print_skip, is_approx_fp)
++        return v_star
++    end
+ 
+     iterate = 0
+     err = err_tol + 1
+@@ -88,3 +133,177 @@ function compute_fixed_point(T::Function,
+ 
+     return v
+ end
++
++
++@doc raw"""
++    _compute_fixed_point_ig(T, v, max_iter, verbose, print_skip, is_approx_fp)
++
++Implement the imitation game algorithm by McLennan and Tourky (2006) for
++computing an approximate fixed point of `T`.
++
++Starting with ``x_1 = v`` and ``y_1 = T(x_1)``, set ``x_2 = y_1``, and for
++``m = 2, 3, \ldots``, compute ``y_m = T(x_m)`` and set ``x_{m+1} =
++\sum_{k=1}^m \rho_k y_k``, where ``\rho`` is player 2's mixed action in the
++Nash equilibrium of the imitation game between player 1, who chooses ``i``
++with payoff ``-\lVert x_i - y_j \rVert^2``, and player 2, who chooses ``j``
++with payoff 1 if ``i = j`` and 0 otherwise. The Nash equilibrium is computed
++by the Lemke-Howson algorithm with ``x_m`` as the initial pivot, formulated
++as a linear complementarity problem (see `_solve_imitation_game`). The
++algorithm terminates when `is_approx_fp(x_m)` is `true` or `m` reaches
++`max_iter`.
++
++# Arguments
++
++- `T::Function`: A function representing the operator ``T``.
++- `v`: The initial condition, a number or an array.
++- `max_iter::Integer`: Maximum number of iterations.
++- `verbose::Integer`: Level of feedback (0 for no output, 1 for warnings
++  only, 2 for warning and convergence messages during iteration).
++- `print_skip::Integer`: If `verbose == 2`, how many iterations to apply
++  between print messages.
++- `is_approx_fp::Function`: A function `is_approx_fp(x)` that returns `true`
++  if `x` is regarded as an approximate fixed point and `false` otherwise.
++
++# Returns
++
++- `x_new`: Approximate fixed point.
++- `converged::Bool`: Whether the routine has converged.
++- `iterate::Int`: Number of iterations.
++"""
++function _compute_fixed_point_ig(T::Function, v, max_iter::Integer,
++                                 verbose::Integer, print_skip::Integer,
++                                 is_approx_fp::Function)
++    x_new = float.(v)  # Copy of v (with floating point elements)
++    y_new = T(x_new)
++    iterate = 1
++    converged = is_approx_fp(x_new)
++
++    X = [x_new]
++    Y = [y_new]
++
++    while !converged && iterate < max_iter
++        if verbose == 2 && iterate % print_skip == 0
++            err = Base.maximum(abs, y_new .- x_new)
++            println("Compute iterate $iterate with error $err")
++        end
++
++        if iterate == 1
++            x_new = float.(y_new)
++        else
++            rho = _solve_imitation_game(X, Y)
++            x_new = sum(rho[k] .* Y[k] for k in 1:length(Y))
++        end
++        y_new = T(x_new)
++        iterate += 1
++        converged = is_approx_fp(x_new)
++
++        if !converged && iterate < max_iter
++            push!(X, x_new)
++            push!(Y, y_new)
++        end
++    end
++
++    if verbose >= 1
++        if !converged
++            @warn("max_iter attained in compute_fixed_point")
++        elseif verbose == 2
++            println("Converged in $iterate steps")
++        end
++    end
++
++    return x_new, converged, iterate
++end
++
++
++const _LCP_STATUS_MSGS = Dict(
++    1 => "iteration limit reached",
++    2 => "ray termination",
++    3 => "numerical difficulties encountered",
++)
++
++@doc raw"""
++    _solve_imitation_game(X, Y; max_iter=10^6)
++
++Compute player 2's mixed action in a Nash equilibrium of the imitation game
++defined by `X = [x_1, ..., x_m]` and `Y = [y_1, ..., y_m]`, by the
++Lemke-Howson algorithm with player 1's action `m` as the initial pivot.
++
++In the imitation game, player 1 chooses ``i`` with payoff
++``-\lVert x_i - y_j \rVert^2``, shifted by a constant for each ``j`` so
++that the payoffs are positive, and player 2 chooses ``j`` with payoff 1 if
++``i = j`` and 0 otherwise. Denoting player 1's (shifted) payoff matrix by
++``A``, the Nash equilibria are given by the solutions ``z = (x, y)`` of the
++linear complementarity problem with
++
++```math
++M =
++\begin{bmatrix}
++0 & -A \\
++-I & 0
++\end{bmatrix},
++\quad
++q = \mathbf{1},
++```
++
++which is solved by `_lcp_lemke_howson!` with initial pivot `m`. (`lcp_lemke`
++cannot be used directly, since it returns the trivial solution ``z = 0`` for
++``q \geq 0``.)
++
++# Arguments
++
++- `X::AbstractVector`: Vector of `m` points (numbers or arrays).
++- `Y::AbstractVector`: Vector of `m` points of the same shape as those in
++  `X`.
++- `;max_iter::Integer(10^6)`: Maximum number of pivoting steps.
++
++# Returns
++
++- `rho::Vector{Float64}`: Player 2's mixed action, of length `m`.
++
++A warning is issued if `_lcp_lemke_howson!` fails (iteration limit, ray
++termination, or numerical difficulties). By the theory this does not happen
++except for the iteration limit or floating point issues; the mixed action
++computed from the last basis is returned in that case.
++"""
++function _solve_imitation_game(X::AbstractVector, Y::AbstractVector;
++                               max_iter::Integer=10^6)
++    m = length(X)
++    n = 2m
++
++    M = zeros(n, n)
++    # Player 1's payoffs: -‖x_i - y_j‖², shifted to have minimum 1 in each
++    # column j
++    for j in 1:m
++        for i in 1:m
++            M[i, m+j] = -sum(abs2, X[i] .- Y[j])
++        end
++        min_ = minimum(view(M, 1:m, m+j))
++        for i in 1:m
++            M[i, m+j] = -(M[i, m+j] - min_ + 1)
++        end
++    end
++    # Player 2's payoffs: identity
++    for i in 1:m
++        M[m+i, i] = -1
++    end
++    q = ones(n)
++
++    z = Vector{Float64}(undef, n)
++    tableau = Matrix{Float64}(undef, n, 2n+2)
++    basis = Vector{Int}(undef, n)
++    piv_options = PivOptions(tol_piv=TOL_PIV, tol_ratio_diff=TOL_RATIO_DIFF)
++    res = _lcp_lemke_howson!(z, tableau, basis, M, q, m;
++                             max_iter=max_iter, piv_options=piv_options)
++    if !res.success
++        @warn("Lemke-Howson did not find a Nash equilibrium of the " *
++              "imitation game ($(_LCP_STATUS_MSGS[res.status])); " *
++              "the mixed action from the last basis is used")
++    end
++
++    rho = z[m+1:n]
++    s = sum(rho)
++    if s != 0
++        rho ./= s
++    end
++    return rho
++end
+diff --git a/src/lcp_lemke.jl b/src/lcp_lemke.jl
+index d942d8a..2653b68 100644
+--- a/src/lcp_lemke.jl
++++ b/src/lcp_lemke.jl
+@@ -384,3 +384,145 @@ function _get_solution!(z::Vector{T},
+ 
+     return z
+ end
++
++
++@doc raw"""
++    _lcp_lemke_howson!(z, tableau, basis, M, q, init_pivot; max_iter=10^6,
++                       piv_options=PivOptions(), col_buf=nothing,
++                       argmins=nothing)
++
++Variant of `lcp_lemke!` for an LCP with ``q \geq 0``, implementing the
++Lemke-Howson algorithm in the form of complementary pivoting on the LCP: start
++from the trivial basic solution ``z = 0`` (``w = q``) and bring ``z_k`` into
++the basis, where ``k`` = `init_pivot`, then perform complementary pivoting
++until ``w_k`` or ``z_k`` leaves the basis. No artificial variable is used.
++
++For a two-player normal form game with positive payoff matrices ``A`` (player
++1, of size ``m \times n``) and ``B`` (player 2, of size ``n \times m``), let
++
++```math
++M =
++\begin{bmatrix}
++0 & -A \\
++-B & 0
++\end{bmatrix},
++\quad
++q = \mathbf{1}.
++```
++
++Then this routine is equivalent to the Lemke-Howson algorithm with initial
++pivot `init_pivot`, and the normalized `z[1:m]` and `z[m+1:m+n]` form a Nash
++equilibrium.
++
++`lcp_lemke!` cannot be used for this purpose, since it returns the trivial
++solution ``z = 0`` when ``q \geq 0``, and starts with the artificial variable
++instead of ``z_k``. This routine differs from `lcp_lemke!` only in these two
++points and in the termination condition.
++
++# Arguments
++
++- `z::Vector{T}`: Vector of length `n` to store the solution. Modified in
++  place.
++- `tableau::Matrix{T}`: Matrix of size `(n, 2n+2)` for workspace (column
++  `2n+1`, for the artificial variable in `lcp_lemke!`, is not used). Modified
++  in place.
++- `basis::Vector{<:Integer}`: Vector of length `n` for workspace. Modified in
++  place.
++- `M::AbstractMatrix`: Matrix of size `(n, n)`.
++- `q::AbstractVector`: Nonnegative vector of length `n`.
++- `init_pivot::Integer`: Index `k` of the variable ``z_k`` that enters the
++  basis first, with `1 <= k <= n`.
++- `;max_iter::Integer(10^6)`: Maximum number of pivoting steps.
++- `;piv_options::PivOptions(PivOptions())`: Tolerance values for pivoting.
++- `;col_buf::Union{Vector{T},Nothing}(nothing)`: Workspace vector of length
++  `n`, allocated internally if `nothing`.
++- `;argmins::Union{Vector{Int},Nothing}(nothing)`: Workspace vector of length
++  at least `n`, allocated internally if `nothing`. Must not alias `basis`.
++
++# Returns
++
++- `::LCPResult`: Object with fields `z`, `success`, `status` (0: solution
++  found, 1: iteration limit reached, 2: ray termination, 3: numerical
++  difficulties encountered), and `num_iter`.
++
++# References
++
++- C. E. Lemke and J. T. Howson, "Equilibrium Points of Bimatrix Games,"
++  Journal of the Society for Industrial and Applied Mathematics (1964),
++  413-423.
++- B. von Stengel, "Equilibrium Computation for Two-Player Games in Strategic
++  and Extensive Form," Chapter 3, Algorithmic Game Theory, 2007.
++"""
++function _lcp_lemke_howson!(
++    z::Vector{T}, tableau::Matrix{T}, basis::Vector{<:Integer},
++    M::AbstractMatrix, q::AbstractVector, init_pivot::Integer;
++    max_iter::Integer=10^6,
++    piv_options::PivOptions=PivOptions(),
++    col_buf::Union{Vector{T},Nothing}=nothing,
++    argmins::Union{Vector{Int},Nothing}=nothing
++) where {T<:AbstractFloat}
++    n = size(M, 1)
++    @assert size(M, 2) == n "M must be square"
++    @assert length(q) == n "q must have length n"
++    @assert all(x -> x >= 0, q) "q must be nonnegative"
++    @assert 1 <= init_pivot <= n "init_pivot must satisfy 1 <= init_pivot <= n"
++    @assert length(z) == n "z must have length n"
++    @assert size(tableau) == (n, 2n+2) "tableau must have size (n, 2n+2)"
++    @assert length(basis) == n "basis must have length n"
++    if col_buf !== nothing
++        @assert length(col_buf) == n "col_buf must have length n"
++    end
++    if argmins !== nothing
++        @assert length(argmins) >= n "argmins must have length at least n"
++        @assert !Base.mightalias(argmins, basis) "argmins must not alias basis"
++    end
++
++    col_buf = col_buf === nothing ? Vector{T}(undef, n) : col_buf
++    argmins = argmins === nothing ? Vector{Int}(undef, n) : argmins
++
++    # Column 2n+1 (covering vector of the artificial variable) is not used
++    _initialize_tableau!(tableau, basis, M, q, ones(T, n))
++
++    success = false
++    status = 1
++    num_iter = 0
++
++    # Unlike lcp_lemke!, start by bringing z_k (column n + k) into the basis
++    pivcol = n + init_pivot
++
++    while num_iter < max_iter
++        pivrow_found, pivrow, resolved = _lex_min_ratio_test!(
++            tableau, pivcol, 1, argmins,
++            tol_piv=piv_options.tol_piv,
++            tol_ratio_diff=piv_options.tol_ratio_diff
++        )
++
++        if !pivrow_found  # Ray termination
++            status = 2
++            break
++        end
++        if !resolved  # Numerical breakdown
++            status = 3
++            break
++        end
++
++        _pivoting!(tableau, pivcol, pivrow, col_buf)
++        basis[pivrow], leaving_var = pivcol, basis[pivrow]
++        num_iter += 1
++
++        # Unlike lcp_lemke!, terminate when w_k or z_k leaves the basis
++        if leaving_var == init_pivot || leaving_var == n + init_pivot
++            success = true
++            status = 0
++            break
++        elseif leaving_var <= n
++            pivcol = leaving_var + n
++        else
++            pivcol = leaving_var - n
++        end
++    end
++
++    _get_solution!(z, tableau, basis)
++
++    return LCPResult(z, success, status, num_iter)
++end
+diff --git a/test/test_compute_fp.jl b/test/test_compute_fp.jl
+index f951409..f06e4f3 100644
+--- a/test/test_compute_fp.jl
++++ b/test/test_compute_fp.jl
+@@ -50,4 +50,102 @@
+         end
+     end
+ 
++    @testset "method=:imitation_game" begin
++        ig_kwargs = Dict{Symbol,Any}(:err_tol => 1e-5, :max_iter => 200,
++                                     :verbose => 0,
++                                     :method => :imitation_game)
++
++        # approximate fixed point within err_tol
++        for mu in (mu_1, mu_2, 1.0)  # mu = 1.0: iteration does not converge
++            let f(x) = T(x, mu)
++                for i in unit_inverval
++                    x_star = compute_fixed_point(f, i; ig_kwargs...)
++                    @test abs(f(x_star) - x_star) <= 1e-5
++                end
++            end
++        end
++
++        # mu_2: the fixed point in (0, 1)
++        let f(x) = T(x, mu_2), fp = (4 * mu_2 - 1) / (4 * mu_2)
++            for i in unit_inverval
++                @test isapprox(compute_fixed_point(f, i; ig_kwargs...), fp;
++                               atol=1e-4)
++            end
++        end
++
++        # mu = 1: iteration does not converge
++        let f(x) = T(x, 1.0)
++            x_star = compute_fixed_point(f, 0.1; err_tol=1e-5, max_iter=200,
++                                         verbose=0)
++            @test abs(f(x_star) - x_star) > 1e-5
++        end
++
++        # array input; integer initial condition
++        let f(x) = [cos(x[2]), sin(x[1])]  # maps [0, 1]^2 into itself
++            for v in ([0.0, 0.0], [1, 1])
++                x_star = compute_fixed_point(f, v; ig_kwargs...)
++                @test x_star isa Vector{Float64}
++                @test maximum(abs, f(x_star) - x_star) <= 1e-5
++            end
++        end
++
++        # matrix input
++        let f(x) = (x .+ [0.5 0.2; 0.1 0.9]) ./ 2
++            x_star = compute_fixed_point(f, zeros(2, 2); ig_kwargs...)
++            @test size(x_star) == (2, 2)
++            @test maximum(abs, f(x_star) - x_star) <= 1e-5
++        end
++
++        # max_iter = 1: v itself is returned
++        let f(x) = T(x, mu_2)
++            @test compute_fixed_point(f, 0.4; ig_kwargs...,
++                                      max_iter=1) == 0.4
++        end
++
++        # _compute_fixed_point_ig with a custom is_approx_fp
++        let f(x) = T(x, mu_2)
++            is_approx_fp(x) = abs(f(x) - x) <= 1e-8
++            x_star, converged, num_iter = QuantEcon._compute_fixed_point_ig(
++                f, 0.4, 200, 0, 1, is_approx_fp
++            )
++            @test converged
++            @test is_approx_fp(x_star)
++            @test 1 <= num_iter <= 200
++
++            x_star, converged, num_iter = QuantEcon._compute_fixed_point_ig(
++                f, 0.4, 3, 0, 1, is_approx_fp
++            )
++            @test !converged
++            @test num_iter == 3
++        end
++
++        # warnings and messages
++        let f(x) = T(x, mu_2)
++            @test_logs (:warn, "max_iter attained in compute_fixed_point") compute_fixed_point(
++                f, 0.4; err_tol=1e-10, max_iter=2, verbose=1,
++                method=:imitation_game
++            )
++        end
++
++        # _solve_imitation_game: warning if Lemke-Howson fails
++        let X = [0.4, 0.6], Y = [0.6, 0.48]
++            # the first pivot never terminates, so max_iter=1 fails
++            msg = "Lemke-Howson did not find a Nash equilibrium of the " *
++                  "imitation game (iteration limit reached); " *
++                  "the mixed action from the last basis is used"
++            @test_logs (:warn, msg) QuantEcon._solve_imitation_game(
++                X, Y; max_iter=1
++            )
++            rho = @test_logs QuantEcon._solve_imitation_game(X, Y)
++            @test length(rho) == 2
++            @test sum(rho) ≈ 1
++        end
++
++        # invalid arguments
++        @test_throws ArgumentError compute_fixed_point(x -> x, 0.5;
++                                                       method=:foo)
++        @test_throws ArgumentError compute_fixed_point(x -> x, 0.5; max_iter=0,
++                                                       method=:imitation_game)
++    end
++
+ end  # @testset
+diff --git a/test/test_lcp_lemke.jl b/test/test_lcp_lemke.jl
+index 5b61bc8..7b9ea08 100644
+--- a/test/test_lcp_lemke.jl
++++ b/test/test_lcp_lemke.jl
+@@ -245,4 +245,52 @@ end
+                                                argmins=basis)
+     end
+ 
++    @testset "_lcp_lemke_howson!: Lemke-Howson as complementary pivoting" begin
++        # From von Stengel (2007), Algorithmic Game Theory
++        A = [3. 3; 2 5; 0 6]  # Player 1
++        B = [3. 2 3; 2 6 1]   # Player 2
++        m, n = size(A)
++        N = m + n
++        # Shift the payoffs to be positive
++        A_pos = A .+ (1 - minimum(A))
++        M = [zeros(m, m) -A_pos; -B zeros(n, n)]
++        q = ones(N)
++
++        z = Vector{Float64}(undef, N)
++        tableau = Matrix{Float64}(undef, N, 2N+2)
++        basis = Vector{Int}(undef, N)
++
++        # init_pivot => NE
++        NEs = Dict(1 => ([1., 0, 0], [1., 0]),
++                   2 => ([0., 1/3, 2/3], [1/3, 2/3]))
++
++        for k in 1:N
++            res = @inferred QuantEcon._lcp_lemke_howson!(z, tableau, basis,
++                                                         M, q, k)
++            _assert_success(res, M, q; rtol=1e-13, atol=1e-13)
++            @test any(res.z .> 0)  # Not the trivial solution
++            x, y = res.z[1:m] / sum(res.z[1:m]), res.z[m+1:N] / sum(res.z[m+1:N])
++            if haskey(NEs, k)
++                @test x ≈ NEs[k][1]
++                @test y ≈ NEs[k][2]
++            end
++            # Nash equilibrium conditions
++            @test all(A * y .<= maximum(A * y) + 1e-12)
++            @test dot(x, A * y) ≈ maximum(A * y)
++            @test dot(y, B * x) ≈ maximum(B * x)
++        end
++
++        # Iteration limit
++        res = QuantEcon._lcp_lemke_howson!(z, tableau, basis, M, q, 2;
++                                           max_iter=1)
++        @test !res.success
++        @test res.status == 1
++        @test res.num_iter == 1
++
++        # argmins must not alias basis
++        @test_throws AssertionError QuantEcon._lcp_lemke_howson!(
++            z, tableau, basis, M, q, 1, argmins=basis
++        )
++    end
++
+ end
+-- 
+2.45.2
+
